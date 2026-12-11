@@ -920,3 +920,45 @@ async def test_release_session_skips_drain_when_no_pending_tasks(
 
     assert drain_called is False
     assert session.session_id not in provider._runtime
+
+
+async def test_background_completion_recovery_snapshot_boundary() -> None:
+    """Characterize recovery from snapshots taken before and after completion (issue #10725).
+
+    This is an investigation of the current persistence boundary, not a claim
+    that the provider supports durable background execution across restarts.
+    """
+    import copy
+
+    provider = _make_provider(_FakeAgent("Worker", response_text="finished"))
+    session = _make_session()
+    tools = await _get_tools(provider, session)
+    for description in ("first", "second"):
+        await _invoke_tool(
+            tools["background_agents_start_task"],
+            agent_name="Worker",
+            input=description,
+            description=description,
+        )
+    # Simulate the last durable snapshot before a parent-session save failure.
+    before_completion = copy.deepcopy(session.to_dict())
+    for task_id in (1, 2):
+        await _invoke_tool(tools["background_agents_wait_for_first_completion"], task_ids=[task_id])
+        assert await _invoke_tool(tools["background_agents_get_task_results"], task_id=task_id) == "finished"
+    after_completion = copy.deepcopy(session.to_dict())
+
+    # A fresh provider has no references to tasks running in the old process.
+    recovered = _make_provider(_FakeAgent("Worker"))
+    stale_session = AgentSession.from_dict(before_completion)
+    stale_tools = await _get_tools(recovered, stale_session)
+    for task_id in (1, 2):
+        result = await _invoke_tool(stale_tools["background_agents_get_task_results"], task_id=task_id)
+        assert "lost" in result.lower()
+
+    # A successfully saved terminal result remains readable without re-execution.
+    restored = AgentSession.from_dict(after_completion)
+    restored_tools = await _get_tools(_make_provider(_FakeAgent("Worker")), restored)
+    for task_id in (1, 2):
+        for _ in range(2):
+            result = await _invoke_tool(restored_tools["background_agents_get_task_results"], task_id=task_id)
+            assert result == "finished"
