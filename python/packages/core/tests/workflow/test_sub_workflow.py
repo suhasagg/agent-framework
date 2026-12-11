@@ -1049,3 +1049,71 @@ async def test_workflow_executor_orphaned_output_forward_cannot_repopulate_a_res
     await asyncio.sleep(0)
 
     assert not await ctx_impl.has_messages()
+
+
+async def test_nested_cancel_recovery_after_checkpoint_write_failure() -> None:
+    """Investigate recovery from the last committed checkpoint after failed cancellation (#10724)."""
+
+    class FaultStorage(InMemoryCheckpointStorage):
+        fail = False
+        failures = 0
+
+        async def save(self, checkpoint: WorkflowCheckpoint) -> str:
+            if self.fail:
+                self.failures += 1
+                raise OSError("injected checkpoint persistence failure")
+            return await super().save(checkpoint)
+
+    storage = FaultStorage()
+    responses_seen: list[str] = []
+
+    class Requester(Executor):
+        @handler
+        async def start(self, message: str, ctx: WorkflowContext) -> None:
+            del message
+            await ctx.request_info("first", str, request_id="first-approval")
+            await ctx.request_info("second", str, request_id="second-approval")
+
+        @response_handler
+        async def respond(self, request: str, response: str, ctx: WorkflowContext) -> None:
+            del response, ctx
+            responses_seen.append(request)
+
+    def build() -> Workflow:
+        child = WorkflowBuilder(start_executor=Requester(id="requester")).build()
+        wrapped = WorkflowExecutor(child, id="child", propagate_request=True)
+        return WorkflowBuilder(
+            name="nested-cancel-failure", start_executor=wrapped, checkpoint_storage=storage,
+        ).build()
+
+    workflow = build()
+    paused = await workflow.run("start")
+    assert {e.request_id for e in paused.get_request_info_events()} == {"first-approval", "second-approval"}
+    await workflow.run(responses={"first-approval": "yes"})
+    checkpoint = await storage.get_latest(workflow_name=workflow.name)
+    assert checkpoint is not None
+    assert set(checkpoint.pending_request_info_events) == {"second-approval"}
+    assert responses_seen == ["first"]
+
+    storage.fail = True
+    try:
+        try:
+            await build().cancel_pending_requests(
+                ["second-approval"], checkpoint_id=checkpoint.checkpoint_id,
+                checkpoint_storage=storage,
+            )
+        except Exception:
+            # The assertion below ensures the targeted storage fault actually fired.
+            # Recovery behavior is evaluated independently of the wrapper exception type.
+            pass
+        assert storage.failures > 0
+    finally:
+        storage.fail = False
+
+    recovered = build()
+    restored = await recovered.run(checkpoint_id=checkpoint.checkpoint_id)
+    assert {e.request_id for e in restored.get_request_info_events()} == {"second-approval"}
+    assert responses_seen == ["first"]
+    result = await recovered.cancel_pending_requests(["second-approval"])
+    assert result.get_request_info_events() == []
+    assert responses_seen == ["first"]
