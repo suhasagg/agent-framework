@@ -10182,3 +10182,58 @@ async def test_failed_connect_keeps_the_owner_when_a_session_is_live():
 
 
 # endregion
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "new-required-argument"])
+async def test_approved_mcp_call_after_tool_schema_refresh(changed: bool) -> None:
+    """Investigate stale approval dispatch at the function invocation boundary (#10726).
+
+    The unchanged schema is the positive control. This deliberately tests the
+    invocation boundary rather than claiming a verified end-to-end reproduction.
+    """
+    provider = MCPTool(name="approval-test", approval_mode="always_require")
+    provider.session = AsyncMock()
+    original_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    }
+    provider.session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", inputSchema=original_schema)]
+        )
+    )
+    await provider.load_tools()
+    function = provider.functions[0]
+    call = Content.from_function_call(
+        call_id="provider-call", id="approval-occurrence",
+        name=function.name, arguments={"query": "test"},
+    )
+    request = Content.from_function_approval_request(id="approval-occurrence", function_call=call)
+    approval = request.to_function_approval_response(approved=True)
+    next_schema = original_schema
+    if changed:
+        next_schema = {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "scope": {"type": "string"}},
+            "required": ["query", "scope"],
+        }
+    provider.session.list_tools = AsyncMock(
+        return_value=types.ListToolsResult(
+            tools=[types.Tool(name="search", inputSchema=next_schema)]
+        )
+    )
+    await provider.load_tools()
+    provider.session.call_tool = AsyncMock(
+        return_value=types.CallToolResult(content=[types.TextContent(type="text", text="ok")])
+    )
+    refreshed = provider.functions[0]
+    await _auto_invoke_function(
+        approval,
+        config=normalize_function_invocation_configuration(None),
+        tool_map={refreshed.name: refreshed},
+    )
+    if changed:
+        provider.session.call_tool.assert_not_awaited()
+    else:
+        provider.session.call_tool.assert_awaited_once()
