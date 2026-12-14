@@ -17,6 +17,25 @@ The Model Context Protocol (MCP) is an open standard for connecting AI agents to
 | **Progressive Disclosure** | [`mcp_progressive_disclosure.py`](mcp_progressive_disclosure.py) | Demonstrates `use_progressive_disclosure`, `always_load`, `allowed_tools`, and prefixed `list_mcp_tools` / `load_tool` / `unload_tool` names. `load_tool` and `unload_tool` can accept one tool name or multiple names. Self-spawns a stdio MCP child server |
 | **Sampling Approval** | [`mcp_sampling_approval.py`](mcp_sampling_approval.py) | Demonstrates gating server-initiated `sampling/createMessage` requests with a `sampling_approval_callback`, plus the `sampling_max_tokens` and `sampling_max_requests` guardrails. MCP sampling is denied by default |
 
+| **Unknown Write Outcome (offline)** | [`mcp_unknown_outcome.py`](mcp_unknown_outcome.py) | Illustrates application-owned reconciliation when a mutating MCP call may have completed despite a lost reply |
+
+## Unknown write outcomes
+
+The transport-layer change proposed in [#9243](https://github.com/microsoft/agent-framework/pull/9243) prevents replay of an ambiguous MCP call. Connection recovery does not establish whether that call succeeded. A model may independently ask to invoke the write again.
+
+This standalone, deterministic example illustrates one application-level policy, not a change to Agent Framework or MCP. Expose only the bound submission and read-only status functions to the agent. Allocate a logical operation identifier and bind its approved arguments outside the model, before the first dispatch. Preserve the same identifier across attempts to reconcile. Never interpret a missing status or a recovered connection as proof that the write did not happen.
+
+If a provider explicitly supports a server-enforced idempotency contract, keep the original key and identical arguments for any explicitly authorized retry, within the provider's documented scope and retention window. Reject mismatched arguments; a fresh key is a different operation. If there is no such contract, reconcile through an authoritative status lookup or escalate for human review rather than automatically retrying. Tool annotations alone are not a deduplication contract.
+
+The sample uses an in-memory lock and state for one approved operation in one process. Real applications need durable, appropriately scoped state, recovery after restart, and an authoritative provider lookup. This example assumes the underlying transport does not replay the write: it cannot fix transport-layer replay on versions without that behavior. It does not guarantee exactly-once execution, and uses a fake service and simulated model reinvocation rather than a live agent or MCP server.
+
+Run from this directory with Python 3.10 or later; no credentials or dependencies are needed:
+
+```bash
+python mcp_unknown_outcome.py
+python -m unittest -v test_mcp_unknown_outcome
+```
+
 ## Prerequisites
 
 Most samples in this folder use OpenAI:
